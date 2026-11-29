@@ -2,7 +2,9 @@ package task
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
@@ -11,6 +13,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"tracker_cli/internal/domain/entity"
+	"tracker_cli/internal/repository/api"
 	"tracker_cli/internal/repository/ws"
 )
 
@@ -475,5 +478,216 @@ func TestTaskTimer_HandleExitServerLost(t *testing.T) {
 	}
 	if strings.Contains(logBuf.String(), "timer cancelled without saving") {
 		t.Fatalf("log has the cancel line: %q", logBuf.String())
+	}
+}
+
+// finalizerCall is one recorded sessionFinalizer call.
+type finalizerCall struct {
+	elapsed   time.Duration
+	completed bool
+}
+
+// swapFinalizer records sessionFinalizer calls instead of finalizing; t.Cleanup restores it.
+func swapFinalizer(t *testing.T) *[]finalizerCall {
+	t.Helper()
+	calls := &[]finalizerCall{}
+	orig := sessionFinalizer
+	sessionFinalizer = func(_ *TaskTimer, elapsed time.Duration, completed bool) {
+		*calls = append(*calls, finalizerCall{elapsed: elapsed, completed: completed})
+	}
+	t.Cleanup(func() { sessionFinalizer = orig })
+	return calls
+}
+
+// newStartedModel is a 30-minute focus timer started ago ago.
+func newStartedModel(ago time.Duration) teaTimerModel {
+	m := newTeaTimerModel(&TaskTimer{Name: "focus", Role: "work", TimeDuration: 30}, entity.RunningTask{
+		TaskName: "focus", Role: "work", IsRunning: true, TargetDuration: 30, StartTime: time.Now().Add(-ago),
+	})
+	m.task.beginSession(m.startTime)
+	return m
+}
+
+// checkNotRunningStopClosesAsCompleted: a stop at the target answered "not running" closes
+// the timer as a completed, saved sprint and Run would return nil.
+func checkNotRunningStopClosesAsCompleted(t *testing.T, stopErr error) {
+	t.Helper()
+	swapRetrySeams(t)
+	calls := swapFinalizer(t)
+	m := newStartedModel(30 * time.Minute)
+	_ = m.beginStop(false)
+
+	m, cmd := updateTimer(t, m, stopTaskResultMsg{err: stopErr})
+	if !isQuit(cmd) {
+		t.Fatal("expected tea.Quit, no retry")
+	}
+	if want := (exitState{shouldSave: true, completed: true}); m.exitState != want {
+		t.Fatalf("exitState = %+v, want %+v", m.exitState, want)
+	}
+	var buf bytes.Buffer
+	if err := m.task.handleExit(&buf, m); err != nil {
+		t.Fatalf("handleExit = %v, want nil", err)
+	}
+	if len(*calls) != 1 || !(*calls)[0].completed {
+		t.Fatalf("finalizer calls = %+v, want one completed", *calls)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("unexpected output: %q", buf.String())
+	}
+}
+
+func TestTeaTimerModel_StopNotRunningClosesAsCompleted(t *testing.T) {
+	checkNotRunningStopClosesAsCompleted(t, fmt.Errorf("stop running task: %w",
+		&api.StatusError{StatusCode: 404, Message: `task "focus" not found or not running`}))
+}
+
+// TestTeaTimerModel_OldServer500: a server without the 404 answers the same stop with 500.
+func TestTeaTimerModel_OldServer500(t *testing.T) {
+	checkNotRunningStopClosesAsCompleted(t, fmt.Errorf("stop running task: %w",
+		&api.StatusError{StatusCode: 500, Message: `failed to get task: task "focus" not found or not running`}))
+}
+
+func TestTeaTimerModel_TaskStoppedEventWhileStoppingFillsSplit(t *testing.T) {
+	swapRetrySeams(t)
+	calls := swapFinalizer(t)
+	m := newRetryTestModel()
+	m.task.beginSession(m.startTime)
+	_ = m.beginStop(false)
+
+	m, cmd := updateTimer(t, m, wsEventMsg{event: ws.Event{
+		Type:     ws.EventTaskStopped,
+		TaskName: "focus",
+		Reason:   "target_reached",
+		Data:     json.RawMessage(`{"time_duration":20,"split":[{"kind":"today","minutes":2},{"kind":"debt","day":"friday","minutes":18}]}`),
+	}})
+	if !isQuit(cmd) {
+		t.Fatal("expected tea.Quit")
+	}
+	if !m.exitState.shouldSave || !m.exitState.completed {
+		t.Fatalf("exitState = %+v, want shouldSave and completed", m.exitState)
+	}
+	if m.task.TimeDone != 20 {
+		t.Fatalf("TimeDone = %v, want 20", m.task.TimeDone)
+	}
+	if got, want := FormatSplit(m.task.Split), "Записано: сегодня 2 · Пт +18"; got != want {
+		t.Fatalf("FormatSplit = %q, want %q", got, want)
+	}
+	var buf bytes.Buffer
+	if err := m.task.handleExit(&buf, m); err != nil {
+		t.Fatalf("handleExit = %v, want nil", err)
+	}
+	if len(*calls) != 1 || !(*calls)[0].completed {
+		t.Fatalf("finalizer calls = %+v, want one completed", *calls)
+	}
+}
+
+func TestTeaTimerModel_TaskStoppedEventKeepsAbortFlag(t *testing.T) {
+	swapRetrySeams(t)
+	calls := swapFinalizer(t)
+	m := newRetryTestModel()
+	m.task.beginSession(m.startTime)
+	_ = m.beginStop(true)
+
+	m, cmd := updateTimer(t, m, wsEventMsg{event: ws.Event{Type: ws.EventTaskStopped, TaskName: "focus", Reason: "manual"}})
+	if !isQuit(cmd) {
+		t.Fatal("expected tea.Quit")
+	}
+	if want := (exitState{shouldSave: true, abortPlan: true}); m.exitState != want {
+		t.Fatalf("exitState = %+v, want %+v", m.exitState, want)
+	}
+	var buf bytes.Buffer
+	if err := m.task.handleExit(&buf, m); !errors.Is(err, ErrTaskAborted) {
+		t.Fatalf("handleExit = %v, want ErrTaskAborted", err)
+	}
+	if len(*calls) != 1 || (*calls)[0].completed {
+		t.Fatalf("finalizer calls = %+v, want one not completed", *calls)
+	}
+}
+
+func TestTeaTimerModel_PollWithoutTaskWhileStoppingCloses(t *testing.T) {
+	swapRetrySeams(t)
+	swapFinalizer(t)
+	m := newRetryTestModel()
+	_ = m.beginStop(false)
+
+	m, cmd := updateTimer(t, m, statusPollMsg{})
+	if !isQuit(cmd) {
+		t.Fatal("expected tea.Quit")
+	}
+	if !m.exitState.shouldSave {
+		t.Fatalf("exitState = %+v, want shouldSave", m.exitState)
+	}
+}
+
+func TestTeaTimerModel_PollWithoutTaskCompletedWithinSlack(t *testing.T) {
+	swapRetrySeams(t)
+	swapFinalizer(t)
+
+	m := newStartedModel(30*time.Minute - 3*time.Second)
+	m, cmd := updateTimer(t, m, statusPollMsg{})
+	if !isQuit(cmd) {
+		t.Fatal("expected tea.Quit")
+	}
+	if !m.exitState.shouldSave || !m.exitState.completed {
+		t.Fatalf("3 s before the target: exitState = %+v, want shouldSave and completed", m.exitState)
+	}
+
+	m = newStartedModel(20 * time.Minute)
+	m, _ = updateTimer(t, m, statusPollMsg{})
+	if !m.exitState.shouldSave || m.exitState.completed {
+		t.Fatalf("10 min before the target: exitState = %+v, want shouldSave, not completed", m.exitState)
+	}
+}
+
+func TestTeaTimerModel_StopClientErrorNotRetried(t *testing.T) {
+	swapRetrySeams(t)
+	calls := swapFinalizer(t)
+	m := newStartedModel(10 * time.Minute)
+	_ = m.beginStop(false)
+
+	m, cmd := updateTimer(t, m, stopTaskResultMsg{err: fmt.Errorf("stop running task: %w",
+		&api.StatusError{StatusCode: 400, Message: "invalid body"})})
+	if !isQuit(cmd) {
+		t.Fatal("expected tea.Quit at once, no retry")
+	}
+	if !strings.Contains(m.exitState.serverErr, "invalid body") || m.exitState.serverLost {
+		t.Fatalf("exitState = %+v, want serverErr with the server's message", m.exitState)
+	}
+	var buf bytes.Buffer
+	err := m.task.handleExit(&buf, m)
+	if !errors.Is(err, ErrServerError) || !errors.Is(err, ErrTaskAborted) {
+		t.Fatalf("handleExit = %v, want ErrServerError wrapping ErrTaskAborted", err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "invalid body") || strings.Contains(out, "unreachable") {
+		t.Fatalf("unexpected message: %q", out)
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("finalizer calls = %+v, want none", *calls)
+	}
+}
+
+func TestTeaTimerModel_Stop5xxRetriedThenNamesServerError(t *testing.T) {
+	s := swapRetrySeams(t)
+	t0 := s.now
+	m := newStartedModel(10 * time.Minute)
+	_ = m.beginStop(false)
+	stopErr := fmt.Errorf("stop running task: %w", &api.StatusError{StatusCode: 502, Message: "bad gateway"})
+
+	m, cmd := updateTimer(t, m, stopTaskResultMsg{err: stopErr})
+	if cmd == nil || isQuit(cmd) {
+		t.Fatal("5xx inside the window: expected a retry, got quit or nil")
+	}
+	if got := m.getStatus(); got != "server error, retrying" {
+		t.Fatalf("status while retrying = %q, want %q", got, "server error, retrying")
+	}
+
+	s.now = t0.Add(31 * time.Second)
+	m, cmd = updateTimer(t, m, stopTaskResultMsg{err: stopErr})
+	if !isQuit(cmd) {
+		t.Fatal("expected tea.Quit once the window is over")
+	}
+	if !strings.Contains(m.exitState.serverErr, "bad gateway") || m.exitState.serverLost {
+		t.Fatalf("exitState = %+v, want serverErr with the server's message, not serverLost", m.exitState)
 	}
 }

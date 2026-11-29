@@ -1,6 +1,8 @@
 package task
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -47,9 +49,20 @@ var statusFetcher = api.GetRunningTaskStatus
 // stopRunningTask is swapped by tests.
 var stopRunningTask = api.StopRunningTask
 
+// serverStopSlack is how close to its target a run the server stopped on its own must be
+// to count as completed. Swapped by tests.
+var serverStopSlack = 5 * time.Second
+
+// sessionFinalizer records a saved run after the timer closes. Swapped by tests.
+var sessionFinalizer = (*TaskTimer).finalizeSession
+
 // ErrServerUnreachable is returned when the timer closed because the server stayed
 // unreachable for serverRetryWindow; the task is left running on the server.
 var ErrServerUnreachable = fmt.Errorf("server unreachable: %w", ErrTaskAborted)
+
+// ErrServerError is returned when the timer closed on an error answer of the server (a
+// non-retried status, or a 5xx past serverRetryWindow); the task may still be on the server.
+var ErrServerError = fmt.Errorf("server error: %w", ErrTaskAborted)
 
 type timerKeymap struct {
 	pause key.Binding
@@ -105,11 +118,18 @@ type teaTimerModel struct {
 	exitState   exitState
 	showHelp    bool
 	stopping    bool
+	// stopAbortPlan is the abort flag of the stop in progress, kept for a stop the server
+	// already did.
+	stopAbortPlan bool
+	// done is set once the timer quits: later messages are dropped.
+	done bool
 
 	// pollFailingSince and stopFailingSince mark the first failure of the current run of
 	// failed status polls and stop calls; zero while the server answers.
 	pollFailingSince time.Time
 	stopFailingSince time.Time
+	// lastFailure is the error of the current retry window.
+	lastFailure error
 }
 
 type statusPollMsg struct {
@@ -150,7 +170,8 @@ type exitState struct {
 	shouldSave bool
 	abortPlan  bool
 	completed  bool
-	serverLost bool // the server stayed unreachable past serverRetryWindow
+	serverLost bool   // the server stayed unreachable past serverRetryWindow
+	serverErr  string // the server's error answer the timer closed on
 }
 
 type interruptMsg struct{}
@@ -233,7 +254,49 @@ func (m teaTimerModel) Init() tea.Cmd {
 	return tea.Batch(pollStatusCmd(m.task.Name), smoothTickCmd(), heartbeatTickCmd())
 }
 
+// beginStop marks the timer as stopping and sends the stop; abortPlan is kept for the case
+// the server already stopped the task.
+func (m *teaTimerModel) beginStop(abortPlan bool) tea.Cmd {
+	m.stopping = true
+	m.stopAbortPlan = abortPlan
+	return stopTaskCmd(m.task.Name, abortPlan)
+}
+
+// closeStoppedByServer closes the timer for a task the server has already stopped (its
+// watchdog at the target, or another client) and saves the run. record is the stopped
+// session when the server sent it (TASK_STOPPED data), else nil; reason is the server's.
+func (m teaTimerModel) closeStoppedByServer(record *entity.TaskRecord, reason string, abortPlan bool) (tea.Model, tea.Cmd) {
+	m.updateElapsed()
+	recordReachedTarget := false
+	if record != nil {
+		m.task.TimeDone = float64(record.TimeDuration)
+		m.task.Split = record.Split
+		recordReachedTarget = m.task.TimeDuration > 0 && record.TimeDuration >= m.task.TimeDuration
+	}
+	m.task.TimeEnd = time.Now()
+	completed := reason == "target_reached" ||
+		recordReachedTarget ||
+		(m.duration > 0 && m.elapsed+serverStopSlack >= m.duration)
+	m.exitState = exitState{shouldSave: true, completed: completed, abortPlan: abortPlan}
+	slog.Info("task already stopped on the server", "task", m.task.Name, "reason", reason, "completed", completed)
+	m.done = true
+	return m, tea.Quit
+}
+
+// retryable reports whether a failed call is worth retrying: connection errors and 5xx
+// answers are, other answers of the server are not.
+func retryable(err error) bool {
+	var se *api.StatusError
+	if errors.As(err, &se) {
+		return se.StatusCode >= 500
+	}
+	return true
+}
+
 func (m teaTimerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if m.done {
+		return m, nil
+	}
 	switch msg := msg.(type) {
 	case heartbeatTickMsg:
 		if m.stopping {
@@ -251,32 +314,54 @@ func (m teaTimerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.updateElapsed()
 		if m.duration > 0 && m.elapsed >= m.duration {
-			m.stopping = true
-			return m, stopTaskCmd(m.task.Name, false)
+			cmd := m.beginStop(false)
+			return m, cmd
 		}
 		return m, smoothTickCmd()
 
 	case statusPollMsg:
 		if m.stopping {
+			if msg.err == nil && (msg.task.TaskName == "" || msg.task.TaskName != m.task.Name) {
+				// The server no longer runs the task: it was stopped there.
+				return m.closeStoppedByServer(nil, "", m.stopAbortPlan)
+			}
 			return m, nil
 		}
 		if msg.err != nil {
+			if api.IsTaskNotRunning(msg.err) {
+				m.pollFailingSince = time.Time{}
+				m.lastFailure = nil
+				return m.closeStoppedByServer(nil, "", false)
+			}
+			if !retryable(msg.err) {
+				slog.Error("Running task status refused by the server", "error", msg.err)
+				m.exitState = exitState{serverErr: msg.err.Error()}
+				m.done = true
+				return m, tea.Quit
+			}
 			if m.pollFailingSince.IsZero() {
 				m.pollFailingSince = timerNow()
 			}
+			m.lastFailure = msg.err
 			if timerNow().Sub(m.pollFailingSince) < serverRetryWindow {
 				slog.Warn("Failed to fetch running task status from server, retrying", "error", msg.err)
 				return m, pollStatusCmd(m.task.Name)
 			}
 			slog.Error("Failed to fetch running task status from server", "error", msg.err)
-			m.exitState = exitState{serverLost: true}
+			var se *api.StatusError
+			if errors.As(msg.err, &se) {
+				m.exitState = exitState{serverErr: msg.err.Error()}
+			} else {
+				m.exitState = exitState{serverLost: true}
+			}
+			m.done = true
 			return m, tea.Quit
 		}
 		m.pollFailingSince = time.Time{}
+		m.lastFailure = nil
 		if msg.task.TaskName == "" || msg.task.TaskName != m.task.Name {
 			// Task was stopped or completed from another service!
-			m.exitState = exitState{shouldSave: false, completed: true, abortPlan: false}
-			return m, tea.Quit
+			return m.closeStoppedByServer(nil, "", false)
 		}
 		m.isRunning = msg.task.IsRunning
 		m.accumulated = time.Duration(msg.task.Accumulated) * time.Minute
@@ -285,8 +370,8 @@ func (m teaTimerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.task.TimeDuration = msg.task.TargetDuration
 		m.updateElapsed()
 		if m.duration > 0 && m.elapsed >= m.duration {
-			m.stopping = true
-			return m, stopTaskCmd(m.task.Name, false)
+			cmd := m.beginStop(false)
+			return m, cmd
 		}
 		return m, pollStatusCmd(m.task.Name)
 
@@ -305,22 +390,43 @@ func (m teaTimerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case stopTaskResultMsg:
 		if msg.err != nil {
+			if api.IsTaskNotRunning(msg.err) {
+				// The server stopped the task first (its watchdog at the target): no retry.
+				m.stopFailingSince = time.Time{}
+				m.lastFailure = nil
+				return m.closeStoppedByServer(nil, "", msg.abortPlan)
+			}
+			if !retryable(msg.err) {
+				slog.Error("Stop of the running task refused by the server", "error", msg.err)
+				m.exitState = exitState{serverErr: msg.err.Error()}
+				m.done = true
+				return m, tea.Quit
+			}
 			if m.stopFailingSince.IsZero() {
 				m.stopFailingSince = timerNow()
 			}
+			m.lastFailure = msg.err
 			if timerNow().Sub(m.stopFailingSince) < serverRetryWindow {
 				slog.Warn("Failed to stop running task on server, retrying", "error", msg.err)
 				return m, stopRetryCmd(m.task.Name, msg.abortPlan)
 			}
 			slog.Error("Failed to stop running task on server", "error", msg.err)
-			m.exitState = exitState{serverLost: true}
+			var se *api.StatusError
+			if errors.As(msg.err, &se) {
+				m.exitState = exitState{serverErr: msg.err.Error()}
+			} else {
+				m.exitState = exitState{serverLost: true}
+			}
+			m.done = true
 			return m, tea.Quit
 		}
 		m.stopFailingSince = time.Time{}
+		m.lastFailure = nil
 		m.task.TimeEnd = time.Now()
 		m.task.TimeDone = float64(msg.record.TimeDuration)
 		m.task.Split = msg.record.Split
 		m.exitState = exitState{shouldSave: true, completed: m.elapsed >= m.duration, abortPlan: msg.abortPlan}
+		m.done = true
 		return m, tea.Quit
 
 	case adjustResultMsg:
@@ -333,6 +439,19 @@ func (m teaTimerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case wsEventMsg:
+		if msg.event.Type == ws.EventTaskStopped && (msg.event.TaskName == m.task.Name || msg.event.TaskName == "") {
+			// Also while stopping: the server may have stopped the task before our stop.
+			var record *entity.TaskRecord
+			if len(msg.event.Data) > 0 {
+				var rec entity.TaskRecord
+				if err := json.Unmarshal(msg.event.Data, &rec); err != nil {
+					slog.Warn("TASK_STOPPED data not decoded, no split line", "error", err)
+				} else {
+					record = &rec
+				}
+			}
+			return m.closeStoppedByServer(record, msg.event.Reason, m.stopping && m.stopAbortPlan)
+		}
 		if m.stopping {
 			return m, nil
 		}
@@ -354,11 +473,6 @@ func (m teaTimerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.isRunning = true
 				m.updateElapsed()
 			}
-		case ws.EventTaskStopped:
-			if msg.event.TaskName == m.task.Name || msg.event.TaskName == "" {
-				m.exitState = exitState{shouldSave: false, completed: true, abortPlan: false}
-				return m, tea.Quit
-			}
 		}
 		return m, nil
 
@@ -366,8 +480,8 @@ func (m teaTimerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.stopping {
 			return m, nil
 		}
-		m.stopping = true
-		return m, stopTaskCmd(m.task.Name, true)
+		cmd := m.beginStop(true)
+		return m, cmd
 
 	case tea.KeyMsg:
 		if m.stopping {
@@ -375,11 +489,11 @@ func (m teaTimerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		switch {
 		case key.Matches(msg, m.keymap.quit):
-			m.stopping = true
-			return m, stopTaskCmd(m.task.Name, false)
+			cmd := m.beginStop(false)
+			return m, cmd
 		case key.Matches(msg, m.keymap.abort):
-			m.stopping = true
-			return m, stopTaskCmd(m.task.Name, true)
+			cmd := m.beginStop(true)
+			return m, cmd
 		case key.Matches(msg, m.keymap.pause):
 			return m, togglePauseCmd(m.task.Name, m.isRunning)
 		case key.Matches(msg, m.keymap.add5):
@@ -390,8 +504,8 @@ func (m teaTimerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if !m.task.started() {
 				return m, nil
 			}
-			m.stopping = true
-			return m, stopTaskCmd(m.task.Name, false)
+			cmd := m.beginStop(false)
+			return m, cmd
 		case key.Matches(msg, m.keymap.help):
 			m.showHelp = !m.showHelp
 			return m, nil
@@ -448,6 +562,10 @@ func (m teaTimerModel) getStatus() string {
 		return "quitting"
 	}
 	if !m.pollFailingSince.IsZero() || !m.stopFailingSince.IsZero() {
+		var se *api.StatusError
+		if errors.As(m.lastFailure, &se) {
+			return "server error, retrying"
+		}
 		return "server unreachable, retrying"
 	}
 	if m.isRunning {
@@ -538,7 +656,7 @@ func (t *TaskTimer) Run() error {
 }
 
 // handleExit acts on the timer's exit state; w gets the message shown when the server
-// was lost.
+// was lost or answered with an error.
 func (t *TaskTimer) handleExit(w io.Writer, m teaTimerModel) error {
 	if m.exitState.serverLost {
 		fmt.Fprintf(w, "Server unreachable for %s: timer closed. Task %q stays on the server; it pauses after 3 minutes without a heartbeat and keeps its time. Start it again to resume.\n", serverRetryWindow, t.Name)
@@ -546,12 +664,18 @@ func (t *TaskTimer) handleExit(w io.Writer, m teaTimerModel) error {
 		return ErrServerUnreachable
 	}
 
+	if m.exitState.serverErr != "" {
+		fmt.Fprintf(w, "Server error: %s. Timer closed; task %q may still be on the server.\n", m.exitState.serverErr, t.Name)
+		slog.Warn("timer closed on a server error", "task", t.Name, "error", m.exitState.serverErr)
+		return ErrServerError
+	}
+
 	if !m.exitState.shouldSave {
 		slog.Info("timer cancelled without saving", "task", t.Name)
 		return nil
 	}
 
-	t.finalizeSession(m.elapsed, m.exitState.completed)
+	sessionFinalizer(t, m.elapsed, m.exitState.completed)
 
 	if m.exitState.abortPlan {
 		return ErrTaskAborted

@@ -1,9 +1,12 @@
 package api
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 	"tracker_cli/config"
 )
@@ -41,15 +44,47 @@ func sendRequest(method, path string, body io.Reader) (io.ReadCloser, error) {
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		if resp.StatusCode == http.StatusInternalServerError {
-			return nil, fmt.Errorf("server error: %d", resp.StatusCode)
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
+		resp.Body.Close()
+		var payload struct {
+			Message string `json:"message"`
 		}
-		if resp.StatusCode == http.StatusNotFound {
-			return nil, fmt.Errorf("not found: %d", resp.StatusCode)
+		if json.Unmarshal(raw, &payload) != nil {
+			payload.Message = ""
 		}
-		return nil, fmt.Errorf("request error: status code %d", resp.StatusCode)
+		return nil, &StatusError{StatusCode: resp.StatusCode, Message: strings.TrimSpace(payload.Message)}
 	}
 
 	return resp.Body, nil
 
+}
+
+// maxErrorBody caps how much of a non-200 body is read for its message.
+const maxErrorBody = 64 << 10
+
+// StatusError is a non-200 answer of the server; Message is the body's "message", empty
+// when the body is not JSON or has none.
+type StatusError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *StatusError) Error() string {
+	if e.Message == "" {
+		return fmt.Sprintf("server error %d", e.StatusCode)
+	}
+	return fmt.Sprintf("server error %d: %s", e.StatusCode, e.Message)
+}
+
+// IsTaskNotRunning reports whether err is the server's answer that the named task is not
+// running (already stopped): 404 from a current server, 500 from an older one.
+func IsTaskNotRunning(err error) bool {
+	var se *StatusError
+	if !errors.As(err, &se) {
+		return false
+	}
+	if se.StatusCode != http.StatusNotFound && se.StatusCode != http.StatusInternalServerError {
+		return false
+	}
+	return strings.Contains(se.Message, "not found or not running")
 }
