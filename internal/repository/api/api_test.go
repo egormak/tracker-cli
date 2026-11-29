@@ -97,3 +97,43 @@ func TestIsTaskNotRunning(t *testing.T) {
 		})
 	}
 }
+
+func TestIsTaskUnknown(t *testing.T) {
+	oldTransport := client.Transport
+	defer func() { client.Transport = oldTransport }()
+
+	cases := []struct {
+		name      string
+		transport roundTripFunc
+		want      bool
+	}{
+		{
+			name:      "404 not in the task list",
+			transport: stopAnswers(http.StatusNotFound, `{"status":"error","message":"task \"утпдшыр\" is not in the task list"}`),
+			want:      true,
+		},
+		{
+			name:      "plain-text 404 of an unknown route",
+			transport: stopAnswers(http.StatusNotFound, `Cannot POST /api/v1/timer/run/start`),
+			want:      false,
+		},
+		{
+			name:      "500 with the same text",
+			transport: stopAnswers(http.StatusInternalServerError, `{"status":"error","message":"task \"x\" is not in the task list"}`),
+			want:      false,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			client.Transport = c.transport
+			_, err := StartRunningTask("утпдшыр", "", 25, "", "", 0)
+			if err == nil {
+				t.Fatal("expected an error, got nil")
+			}
+			if got := IsTaskUnknown(err); got != c.want {
+				t.Errorf("IsTaskUnknown(%v) = %v, want %v", err, got, c.want)
+			}
+		})
+	}
+}

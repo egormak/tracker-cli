@@ -88,3 +88,13 @@ func IsTaskNotRunning(err error) bool {
 	}
 	return strings.Contains(se.Message, "not found or not running")
 }
+
+// IsTaskUnknown reports whether err is the server's 404 answer to a start of a name that is
+// not in the task list (nothing was started or stopped).
+func IsTaskUnknown(err error) bool {
+	var se *StatusError
+	if !errors.As(err, &se) {
+		return false
+	}
+	return se.StatusCode == http.StatusNotFound && strings.Contains(se.Message, "is not in the task list")
+}

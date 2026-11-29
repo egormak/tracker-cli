@@ -49,6 +49,9 @@ var statusFetcher = api.GetRunningTaskStatus
 // stopRunningTask is swapped by tests.
 var stopRunningTask = api.StopRunningTask
 
+// startRunningTask is swapped by tests.
+var startRunningTask = api.StartRunningTask
+
 // serverStopSlack is how close to its target a run the server stopped on its own must be
 // to count as completed. Swapped by tests.
 var serverStopSlack = 5 * time.Second
@@ -599,7 +602,10 @@ func formatDuration(d time.Duration) string {
 
 func (t *TaskTimer) Run() error {
 	// Call server to start the running task
-	runningTask, err := api.StartRunningTask(t.Name, t.Role, t.TimeDuration, t.SourceDay, t.Origin, t.DebtShare)
+	runningTask, err := startRunningTask(t.Name, t.Role, t.TimeDuration, t.SourceDay, t.Origin, t.DebtShare)
+	if api.IsTaskUnknown(err) {
+		return unknownTaskError(t.Name)
+	}
 	if err != nil {
 		return fmt.Errorf("failed to start task on server: %w", err)
 	}
